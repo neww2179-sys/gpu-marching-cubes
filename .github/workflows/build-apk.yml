@@ -1,0 +1,166 @@
+name: Build Android APK
+
+on:
+  workflow_dispatch:
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Checkout project
+        uses: actions/checkout@v4
+
+      - name: Get godot-cpp 4.5
+        uses: actions/checkout@v4
+        with:
+          repository: godotengine/godot-cpp
+          ref: godot-4.5-stable
+          path: godot-cpp
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install SCons
+        run: pip install scons
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Install Android SDK parts
+        run: |
+          yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses > /dev/null || true
+          $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager "platform-tools" "build-tools;35.0.1" "platforms;android-35" "cmake;3.10.2.4988404" "ndk;28.1.13356709"
+          ls $ANDROID_HOME/ndk
+
+      - name: Write C++ build file and gdextension config
+        run: |
+          mkdir -p gdextension/bin
+          cat > SConstruct <<'EOF'
+          env = SConscript("godot-cpp/SConstruct")
+          env.Append(CPPPATH=["gdextension/src/"])
+          sources = Glob("gdextension/src/*.cpp")
+          library = env.SharedLibrary("gdextension/bin/libhigh_performance{}{}".format(env["suffix"], env["SHLIBSUFFIX"]), source=sources)
+          Default(library)
+          EOF
+          cat > gdextension/bin/high_performance.gdextension <<'EOF'
+          [configuration]
+
+          entry_symbol = "high_performance_library_init"
+          compatibility_minimum = 4.1
+
+          [libraries]
+
+          windows.debug.x86_64 = "res://gdextension/bin/high_performance.windows.template_debug.x86_64.dll"
+          windows.release.x86_64 = "res://gdextension/bin/high_performance.windows.template_release.x86_64.dll"
+          android.debug.arm64 = "res://gdextension/bin/libhigh_performance.android.template_debug.arm64.so"
+          android.release.arm64 = "res://gdextension/bin/libhigh_performance.android.template_release.arm64.so"
+          EOF
+
+      - name: Build C++ library for Android arm64
+        env:
+          ANDROID_NDK_ROOT: /usr/local/lib/android/sdk/ndk/28.1.13356709
+        run: |
+          scons platform=android arch=arm64 target=template_debug
+          ls -la gdextension/bin
+
+      - name: Install Godot 4.5 and export templates
+        run: |
+          wget -q https://github.com/godotengine/godot/releases/download/4.5-stable/Godot_v4.5-stable_linux.x86_64.zip
+          wget -q https://github.com/godotengine/godot/releases/download/4.5-stable/Godot_v4.5-stable_export_templates.tpz
+          unzip -q Godot_v4.5-stable_linux.x86_64.zip
+          sudo mv Godot_v4.5-stable_linux.x86_64 /usr/local/bin/godot
+          mkdir -p ~/.local/share/godot/export_templates
+          unzip -q Godot_v4.5-stable_export_templates.tpz
+          mv templates ~/.local/share/godot/export_templates/4.5.stable
+          sudo apt-get update
+          sudo apt-get install -y xvfb libvulkan1 mesa-vulkan-drivers libfontconfig1 libxcursor1 libxinerama1 libxrandr2 libxi6 libxkbcommon0 libgl1
+          godot --version
+
+      - name: Prepare Godot editor settings and debug keystore
+        run: |
+          keytool -genkey -v -keystore $HOME/debug.keystore -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 -storepass android -keypass android -dname "CN=Android Debug,O=Android,C=US"
+          mkdir -p ~/.config/godot
+          for name in editor_settings-4.tres editor_settings-4.5.tres; do
+          cat > ~/.config/godot/$name <<EOF
+          [gd_resource type="EditorSettings" format=3]
+
+          [resource]
+          export/android/java_sdk_path = "$JAVA_HOME"
+          export/android/android_sdk_path = "$ANDROID_HOME"
+          export/android/debug_keystore = "$HOME/debug.keystore"
+          export/android/debug_keystore_user = "androiddebugkey"
+          export/android/debug_keystore_pass = "android"
+          EOF
+          done
+
+      - name: Patch project for Android
+        run: |
+          sed -i '/rendering_device\/staging_buffer/d' project.godot
+          sed -i 's/low_processor_mode=true/low_processor_mode=false/' project.godot
+          sed -i '/^\[rendering\]/a textures/vram_compression/import_etc2_astc=true' project.godot
+          sed -i '/^\[display\]/a window/handheld/orientation=0' project.godot
+          cat > export_presets.cfg <<'EOF'
+          [preset.0]
+
+          name="Android"
+          platform="Android"
+          runnable=true
+          advanced_options=false
+          dedicated_server=false
+          custom_features=""
+          export_filter="all_resources"
+          include_filter=""
+          exclude_filter=""
+          export_path="build/afterfall-debug.apk"
+          encryption_include_filters=""
+          encryption_exclude_filters=""
+          seed=0
+          encrypt_pck=false
+          encrypt_directory=false
+          script_export_mode=2
+
+          [preset.0.options]
+
+          gradle_build/use_gradle_build=false
+          architectures/armeabi-v7a=false
+          architectures/arm64-v8a=true
+          architectures/x86=false
+          architectures/x86_64=false
+          version/code=1
+          version/name="0.1"
+          package/unique_name="com.afterfall.game"
+          package/name="After The Fall"
+          package/signed=true
+          screen/immersive_mode=true
+          EOF
+          mkdir -p build
+
+      - name: Mark compute shaders for import
+        run: |
+          for f in $(find . -name "*.glsl"); do
+            if grep -q "#\[compute\]" "$f" || [[ "$f" == *".compute.glsl" ]]; then
+              echo "Compute shader: $f"
+              printf '[remap]\n\nimporter="rd_shader"\ntype="RDShaderFile"\n' > "${f}.import"
+            fi
+          done
+
+      - name: Import assets
+        run: |
+          xvfb-run --server-args="-screen 0 1024x768x24" godot --audio-driver Dummy --rendering-driver vulkan --import --path .
+
+      - name: Export debug APK
+        run: |
+          xvfb-run --server-args="-screen 0 1024x768x24" godot --audio-driver Dummy --rendering-driver vulkan --export-debug "Android" build/afterfall-debug.apk --path .
+          ls -la build
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: afterfall-apk
+          path: build/*.apk
