@@ -7,6 +7,8 @@ jobs:
   apk:
     runs-on: ubuntu-latest
     timeout-minutes: 120
+    permissions:
+      contents: write
     steps:
       - name: Checkout project
         uses: actions/checkout@v4
@@ -164,3 +166,11 @@ jobs:
         with:
           name: afterfall-apk
           path: build/*.apk
+
+      - name: Publish APK as a release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: apk-latest
+          name: Latest debug APK
+          prerelease: true
+          files: build/afterfall-debug.apk
